@@ -125,6 +125,25 @@ def parse_args():
         "--quiet", "-q", action="store_true",
         help="Only return exit code (0=ok, 1=warnings, 2=errors)",
     )
+    doc.add_argument(
+        "--hardware", action="store_true",
+        help="Run live ADS1299 SPI/ADC self-test (stop pieeg-server first, no electrodes)",
+    )
+    doc.add_argument(
+        "--device",
+        choices=["pieeg8", "pieeg16", "pieeg24", "jneeg"],
+        default="pieeg16",
+        help="Shield model for --hardware self-test (default: pieeg16)",
+    )
+    doc.add_argument(
+        "--gpio-chip", default=None,
+        help="GPIO chip device path for --hardware (default: auto-detect)",
+    )
+    doc.add_argument(
+        "--spi-speed", type=int, default=None, metavar="HZ",
+        help="SPI clock speed in Hz for --hardware",
+    )
+    doc.add_argument("--profile", **profile_kwargs)
 
     # --- record subcommand ---
     rec = sub.add_parser(
@@ -618,7 +637,14 @@ def main():
     # --- Doctor subcommand (no heavy deps needed) ---
     if args.command == "doctor":
         from .doctor import run_doctor
-        sys.exit(run_doctor(quiet=args.quiet))
+        sys.exit(run_doctor(
+            quiet=args.quiet,
+            hardware=args.hardware,
+            device=args.device,
+            gpio_chip=args.gpio_chip,
+            spi_speed_hz=args.spi_speed,
+            profile=args.profile,
+        ))
 
     # --- Studio subcommand (standalone offline analysis suite) ---
     if args.command == "studio":

@@ -1506,6 +1506,11 @@ Designed for **trusted local networks** (home lab, research bench). Not hardened
 ```bash
 pieeg-server doctor     # checks Pi model, SPI, GPIO, ports, deps, systemd
                         # exit 0 = ok, 1 = warnings, 2 = errors
+
+# Optional live ADS1299 self-test (stop pieeg-server first, disconnect electrodes):
+# verifies chip ID + register readback, DRDY/0xC0 headers, internal short, and 1 Hz test wave
+sudo systemctl stop pieeg-server
+pieeg-server doctor --hardware --device pieeg16   # pieeg8 | pieeg16 | pieeg24 | jneeg
 ```
 
 <details>

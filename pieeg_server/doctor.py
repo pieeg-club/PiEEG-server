@@ -39,7 +39,15 @@ def _fail(msg):
     print(f"  {_RED}✗{_RESET} {msg}")
 
 
-def run_doctor(quiet: bool = False) -> int:
+def run_doctor(
+    quiet: bool = False,
+    *,
+    hardware: bool = False,
+    device: str = "pieeg16",
+    gpio_chip: str | None = None,
+    spi_speed_hz: int | None = None,
+    profile: str = "auto",
+) -> int:
     """
     Run all diagnostic checks.
 
@@ -356,6 +364,30 @@ def run_doctor(quiet: bool = False) -> int:
 
     if not quiet:
         print()
+
+    # ── 8. Opt-in ADC Hardware Self-Test ──
+    if hardware:
+        from .doctor_hw import run_hardware_check
+
+        _labels = {
+            "pieeg8": "PiEEG-8",
+            "pieeg16": "PiEEG-16",
+            "pieeg24": "PiEEG-24",
+            "jneeg": "JNEEG",
+        }
+        if not quiet:
+            print(f"{_BOLD}ADC Hardware Self-Test ({_labels.get(device, device)}){_RESET}")
+        run_hardware_check(
+            device=device,
+            gpio_chip=gpio_chip,
+            spi_speed_hz=spi_speed_hz,
+            profile=profile,
+            ok_fn=ok,
+            warn_fn=warn,
+            fail_fn=fail,
+        )
+        if not quiet:
+            print()
 
     # ── Summary ──
     if not quiet:
