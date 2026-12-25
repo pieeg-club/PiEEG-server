@@ -62,6 +62,7 @@ class PiEEGServer:
         self._num_channels = num_channels
         self._clients: set[websockets.ServerConnection] = set()
         self._filter: MultichannelFilter | None = None
+        self._filter_params: tuple[float, float] = (1.0, 40.0)
         self._notch_filter: MultichannelNotchFilter | None = None
         self.enable_filter()  # filter on by default
         self._queue = acquisition.subscribe()
@@ -94,12 +95,26 @@ class PiEEGServer:
         # designed for the right Nyquist. With the wrong fs (e.g. 250 Hz
         # SOS run on 500 Hz IronBCI-32 data) the filter is grossly miscut
         # and produces near-random noise.
+        self._filter_params = (lowcut, highcut)
         self._filter = MultichannelFilter(
             num_channels=self._num_channels,
             lowcut=lowcut,
             highcut=highcut,
             fs=float(self._sample_rate()),
         )
+
+    def _reset_filters(self):
+        """Reset bandpass and notch filter state after ADC register/mode changes."""
+        if self._filter is not None:
+            if hasattr(self._filter, "reset"):
+                self._filter.reset()
+            else:
+                self.enable_filter(*self._filter_params)
+        if self._notch_filter is not None:
+            if hasattr(self._notch_filter, "reset"):
+                self._notch_filter.reset()
+            else:
+                self.enable_notch(self._notch_filter.freq, self._notch_filter.q)
 
     def _sample_rate(self) -> int:
         """Best-effort hardware sample rate; defaults to 250 Hz (PiEEG/SPI)."""
@@ -382,7 +397,7 @@ class PiEEGServer:
 
         filename = datetime.now().strftime("pieeg_%Y%m%d_%H%M%S.csv")
         output = self._recordings_dir / filename
-        self._recorder = Recorder(self._acq, output=output)
+        self._recorder = Recorder(self._acq, output=output, num_channels=self._num_channels)
         self._record_start_time = time.time()
         self._recorder_task = asyncio.create_task(self._recorder.run())
         logger.info("Recording started: %s", output)
@@ -490,7 +505,7 @@ class PiEEGServer:
 
             self._clients -= stale
 
-            # Emit Hampel replaced_count at ~1 Hz (every 250 frames)
+            # Emit Hampel replaced_count and per-chip bad_frames at ~1 Hz
             _hampel_frame += 1
             if _hampel_frame >= 250:
                 _hampel_frame = 0
@@ -501,6 +516,15 @@ class PiEEGServer:
                     for ws in list(self._clients):
                         try:
                             await ws.send(hpayload)
+                        except websockets.ConnectionClosed:
+                            pass
+                bad = self._acq.bad_frames
+                if bad != getattr(self, "_last_bad_frames", [0, 0, 0]):
+                    self._last_bad_frames = list(bad)
+                    spayload = json.dumps({"spike_config": self._get_spike_config()})
+                    for ws in list(self._clients):
+                        try:
+                            await ws.send(spayload)
                         except websockets.ConnectionClosed:
                             pass
 
@@ -866,6 +890,7 @@ class PiEEGServer:
         return {
             "threshold": hw.spike_threshold,
             "reset_after": hw.spike_reset_after,
+            "bad_frames": self._acq.bad_frames,
         }
 
     async def _ws_spike_config(self, ws, msg: dict):
@@ -1011,6 +1036,7 @@ class PiEEGServer:
             return
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, self._acq.restart_with_config, reg_map)
+        self._reset_filters()
         logger.info("Registers written: %s", {hex(k): hex(v) for k, v in reg_map.items()})
         await self._broadcast_reg_config()
 
@@ -1027,6 +1053,7 @@ class PiEEGServer:
             return
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, self._acq.restart_with_config, dict(reg_map))
+        self._reset_filters()
         logger.info("Register preset applied: %s", preset_name)
         await self._broadcast_reg_config()
 
@@ -1070,6 +1097,7 @@ class PiEEGServer:
         short_regs = {r: 0x01 for r in range(0x05, 0x0D)}
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, self._acq.restart_with_config, short_regs)
+        self._reset_filters()
 
         # 3. Discard first 0.5s (settling time)
         settle_samples = int(0.5 * 250)
@@ -1111,6 +1139,7 @@ class PiEEGServer:
         else:
             normal_regs = {r: 0x00 for r in range(0x05, 0x0D)}
             await loop.run_in_executor(None, self._acq.restart_with_config, normal_regs)
+        self._reset_filters()
 
         # 7. Build verdict and recommendation
         max_rms = max(rms_values) if rms_values else 0
