@@ -49,7 +49,7 @@ export default function RegisterPanel({
   sendCommand,
 }: RegisterPanelProps) {
   const chCount = Math.min(numChannels, NUM_CH_REGS);
-  const is16ch = numChannels > 8;
+  const chipCount = Math.max(1, Math.ceil(numChannels / NUM_CH_REGS));
   const [chValues, setChValues] = useState<number[]>(() =>
     Array(NUM_CH_REGS).fill(0x00)
   );
@@ -165,7 +165,7 @@ export default function RegisterPanel({
   return (
     <div className="register-panel">
       <div className="register-panel-header">
-        <strong>ADS1299 Registers{is16ch ? " (×2 chips)" : ""}</strong>
+        <strong>ADS1299 Registers{chipCount > 1 ? ` (×${chipCount} chips)` : ""}</strong>
         <button className="register-panel-close" onClick={onClose}>
           ✕
         </button>
@@ -188,23 +188,26 @@ export default function RegisterPanel({
 
         {/* Channel registers */}
         <div className="register-channels">
-          {Array.from({ length: chCount }, (_, i) => (
-            <div key={i} className="register-ch-row">
-              <span className="register-ch-label">
-                CH{i + 1}{is16ch ? `+${i + 9}` : ""}SET:
-              </span>
-              <select
-                value={chValues[i]}
-                onChange={(e) => handleChChange(i, parseInt(e.target.value))}
-              >
-                {CH_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    0x{opt.value.toString(16).padStart(2, "0")} — {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          ))}
+          {Array.from({ length: chCount }, (_, i) => {
+            const chIndices = Array.from({ length: chipCount }, (__, c) => i + 1 + c * 8).join("+");
+            return (
+              <div key={i} className="register-ch-row">
+                <span className="register-ch-label">
+                  CH{chIndices}SET:
+                </span>
+                <select
+                  value={chValues[i]}
+                  onChange={(e) => handleChChange(i, parseInt(e.target.value))}
+                >
+                  {CH_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      0x{opt.value.toString(16).padStart(2, "0")} - {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            );
+          })}
         </div>
 
         <button className="btn btn-apply" onClick={handleApply}>

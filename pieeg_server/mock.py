@@ -89,6 +89,10 @@ class MockHardware:
         # Simulated: clamp like the real shield but no bus to reprogram.
         self._spi_speed_hz = max(100_000, min(int(value), 8_000_000))
 
+    @property
+    def bad_frames(self) -> list[int]:
+        return [0, 0, 0]
+
     def open(self):
         self._start_time = time.time()
         self._sample_index = 0
@@ -158,20 +162,15 @@ class MockHardware:
     def configure_registers(self, reg_map: dict[int, int]):
         """Store shadow state and update per-channel data mode from CHnSET values.
 
-        Mirrors real hardware: both ADS1299 chips receive the same register
-        writes, so CHnSET 0x05–0x0C controls channels 1–8 AND 9–16.
+        Mirrors real hardware: all ADS1299 chips receive the same register
+        writes, so CHnSET 0x05-0x0C controls channels 1-8, 9-16, and 17-24.
         """
         self._register_state.update(reg_map)
         for i, reg_addr in enumerate(self.CH_REGS):
             if reg_addr in self._register_state:
                 mode = self._register_state[reg_addr]
-                # Chip 1: channels 0–7
-                if i < self._num_channels:
-                    self._ch_modes[i] = mode
-                # Chip 2: channels 8–15 (mirror, same register on 2nd chip)
-                mirror = i + 8
-                if mirror < self._num_channels:
-                    self._ch_modes[mirror] = mode
+                for ch in range(i, self._num_channels, 8):
+                    self._ch_modes[ch] = mode
 
     def set_input_short(self):
         """Switch all channels to flat noise (±2 µV random)."""

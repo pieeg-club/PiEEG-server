@@ -133,12 +133,23 @@ export function positionForKey(key: string): { x: number; y: number } | null {
   return POS_10_20[key] ?? null;
 }
 
+/** Official PiEEG-24 suggested 10-20 montage (J2: E1-E8, J3: E9-E16, J4: E17-E24). */
+const PIEEG_24_ORDER: string[] = [
+  // J2 (Chip 1 / U5)
+  "Fp1", "Fp2", "C3", "C4", "P7", "P8", "O1", "O2",
+  // J3 (Chip 2 / U6)
+  "F7", "F8", "F3", "F4", "T7", "T8", "P3", "P4",
+  // J4 (Chip 3 / U7)
+  "Fz", "Cz", "Pz", "Oz", "FC3", "FC4", "CP3", "CP4",
+];
+
 /** Default (pre-placement) montage for a channel count. */
 export function defaultMontage(numChannels: number): ElectrodePosition[] {
-  const n = Math.min(numChannels, SCALP_ORDER.length);
+  const order = numChannels === 24 ? PIEEG_24_ORDER : SCALP_ORDER;
+  const n = Math.min(numChannels, order.length);
   const out: ElectrodePosition[] = [];
   for (let i = 0; i < n; i++) {
-    const key = SCALP_ORDER[i];
+    const key = order[i];
     const pos = POS_10_20[key];
     out.push({ key, label: key, x: pos.x, y: pos.y });
   }

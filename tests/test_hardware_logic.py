@@ -518,5 +518,186 @@ class TestAcquisitionRestartWithConfig:
         assert hw.register_state.get(0x05) == 0x01
         assert hw.register_state.get(0x06) == 0x01
 
+        hw.stop() if hasattr(hw, "stop") else None
         acq.stop()
         loop.close()
+
+
+class TestMultiChipAndFramingProtection:
+    """Verify PiEEG-24 shared-clock init, 16-ch decoupled DRDY, and 0xC0 hold."""
+
+    def test_24ch_open_enables_shared_clock_and_starts_3_2_1(self, monkeypatch):
+        """PiEEG-24 must set CONFIG1=0xB6 on chip 1, wait POR, and start 3->2->1."""
+        import pieeg_server.hardware as hw_mod
+
+        events: list[tuple] = []
+
+        class FakeSpiDev:
+            def __init__(self):
+                self.bus_dev = None
+                self.max_speed_hz = 0
+                self.lsbfirst = False
+                self.mode = 0
+                self.bits_per_word = 8
+
+            def open(self, bus, dev):
+                self.bus_dev = (bus, dev)
+                events.append(("spi_open", bus, dev))
+
+            def xfer2(self, data):
+                events.append(("xfer2", self.bus_dev, active_cs[0], tuple(data)))
+                return [0] * len(data)
+
+            def close(self):
+                events.append(("spi_close", self.bus_dev))
+
+        class FakeSpidevModule:
+            SpiDev = FakeSpiDev
+
+        active_cs = ["ce0"]
+        next_fd = [10]
+        fd_to_pin: dict[int, int] = {}
+        sleeps: list[float] = []
+
+        monkeypatch.setattr(hw_mod, "spidev", FakeSpidevModule)
+        monkeypatch.setattr(hw_mod.os.path, "exists", lambda p: True)
+        monkeypatch.setattr(hw_mod.os, "open", lambda path, flags: 99)
+        monkeypatch.setattr(hw_mod.os, "close", lambda fd: None)
+        monkeypatch.setattr(hw_mod.time, "sleep", lambda s: sleeps.append(s))
+
+        class FakeFcntl:
+            @staticmethod
+            def ioctl(fd, req, buf):
+                import struct as _st
+                if req == hw_mod._GPIO_GET_LINEHANDLE:
+                    pin = _st.unpack_from("I", buf, 0)[0]
+                    line_fd = next_fd[0]
+                    next_fd[0] += 1
+                    fd_to_pin[line_fd] = pin
+                    _st.pack_into("i", buf, 360, line_fd)
+                elif req == hw_mod._GPIOHANDLE_SET_VALUES:
+                    pin = fd_to_pin.get(fd)
+                    if buf[0] == 0:
+                        active_cs[0] = f"gpio{pin}"
+                    else:
+                        active_cs[0] = "ce0"
+
+        monkeypatch.setattr(hw_mod, "fcntl", FakeFcntl)
+
+        hw = PiEEGHardware(gpio_chip="/dev/gpiochip4", num_channels=24, profile="pi5")
+        hw.open()
+
+        # Verify GPIO19 (chip 2 CS), GPIO21 (chip 3 CS), GPIO26/13/5 (DRDY 1/2/3) requested
+        assert set(fd_to_pin.values()) == {19, 21, 26, 13, 5}
+
+        # Verify chip 1 sets CONFIG1 = 0xB6 (CLK_EN=1), chips 2 & 3 set CONFIG1 = 0x96
+        cfg1_writes = [
+            (ev[1], ev[2], ev[3][2])
+            for ev in events
+            if ev[0] == "xfer2" and len(ev[3]) == 3 and ev[3][0] == (0x40 | 0x01)
+        ]
+        assert ((0, 0), "ce0", 0xB6) in cfg1_writes
+        assert ((0, 1), "gpio19", 0x96) in cfg1_writes
+        assert ((0, 1), "gpio21", 0x96) in cfg1_writes
+
+        # Verify 200 ms POR sleep after chip 1 clock enable and 150 ms ref settle
+        assert 0.2 in sleeps
+        assert 0.15 in sleeps
+
+        # Verify RDATAC (0x10) and START (0x08) happen in 3 -> 2 -> 1 order
+        cmd_transfers = [
+            (ev[2], ev[3][0])
+            for ev in events
+            if ev[0] == "xfer2" and len(ev[3]) == 1 and ev[3][0] in (0x10, 0x08)
+        ]
+        assert cmd_transfers[-6:] == [
+            ("gpio21", 0x10), ("gpio19", 0x10), ("ce0", 0x10),
+            ("gpio21", 0x08), ("gpio19", 0x08), ("ce0", 0x08),
+        ]
+        hw.close()
+
+    def test_c0_corruption_holds_last_good_chip_without_spike_or_gap(self):
+        """Pre-baseline corrupt frames return None; post-baseline corrupt frames hold last good."""
+        hw = PiEEGHardware(num_channels=24, profile="pi4")
+        hw.spike_threshold = -1
+
+        good_frame = [0xC0, 0x00, 0x00] + [0x00, 0x00, 0x64] * 8  # small clean code
+        corrupt_frame = [0x80, 0xFF, 0xFF] + [0x7F, 0xFF, 0xFF] * 8  # +2.25V spike!
+        short_frame = [0xC0, 0x00]  # truncated frame
+
+        # Before any valid 0xC0 frame is seen, corrupt/short frames must NOT decode
+        assert hw._decode_chip_frame(1, corrupt_frame) is None
+        assert hw._decode_chip_frame(1, short_frame) is None
+        assert hw.bad_frames == [0, 2, 0]
+
+        clean = hw._decode_chip_frame(1, good_frame)
+        assert clean is not None
+        assert hw.bad_frames == [0, 2, 0]
+
+        held = hw._decode_chip_frame(1, corrupt_frame)
+        assert hw.bad_frames == [0, 3, 0]
+        assert held == clean  # +2.25V spike completely suppressed, no frame drop
+
+    def test_16ch_decoupled_poll_handles_drifting_independent_clocks(self):
+        """Simulate drifting Chip 1 (4.00 ms) and Chip 2 (3.93 ms) clocks across a full beat."""
+        hw = PiEEGHardware(num_channels=16, profile="pi4")
+        hw.spike_threshold = -1
+
+        d1_state = [1]
+        d2_state = [1]
+        c1_seq = [0]
+        c2_seq = [0]
+
+        class FakeChipSpi:
+            def __init__(self, is_chip1: bool):
+                self.is_chip1 = is_chip1
+
+            def readbytes(self, n):
+                # ADS1299 drives DRDY back high immediately on SCLK
+                if self.is_chip1:
+                    d1_state[0] = 1
+                    c1_seq[0] += 1
+                    val = 100 + (c1_seq[0] % 20)
+                else:
+                    d2_state[0] = 1
+                    c2_seq[0] += 1
+                    val = 200 + (c2_seq[0] % 20)
+                return [0xC0, 0x00, 0x00] + [0x00, (val >> 8) & 0xFF, val & 0xFF] * 8
+
+        hw._spi1 = FakeChipSpi(True)
+        hw._spi2 = FakeChipSpi(False)
+        hw._drdy_get = lambda: d1_state[0]
+        hw._drdy2_get = lambda: d2_state[0]
+        hw._cs_set = lambda v: None
+
+        # Step virtual time in 50 us ticks over 1.0 s (~250 samples, full clock-beat crossing)
+        next_c1_us = 4000
+        next_c2_us = 3930
+        emitted = []
+        for t_us in range(0, 1_000_000, 50):
+            if t_us >= next_c1_us:
+                d1_state[0] = 0
+                next_c1_us += 4000
+            if t_us >= next_c2_us:
+                d2_state[0] = 0
+                next_c2_us += 3930
+            s = hw.poll_sample()
+            if s is not None:
+                assert len(s) == 16
+                assert all(abs(v) < 100.0 for v in s)
+                emitted.append(s)
+
+        assert 245 <= len(emitted) <= 251
+        assert hw.bad_frames == [0, 0, 0]
+
+    def test_24ch_mock_mirrors_registers_across_all_3_chips(self):
+        """Setting CH1SET on 24-ch mock mirrors across ch0, ch8, and ch16."""
+        from pieeg_server.mock import MockHardware
+        hw = MockHardware(num_channels=24)
+        hw.open()
+        hw.configure_registers({0x05: 0x05})
+        assert hw._ch_modes[0] == 0x05
+        assert hw._ch_modes[8] == 0x05
+        assert hw._ch_modes[16] == 0x05
+        assert hw._ch_modes[1] == 0x00
+        assert hw._ch_modes[17] == 0x00

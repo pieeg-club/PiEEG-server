@@ -15,7 +15,7 @@
 // carry no signal and are drawn as inert markers.
 // ─────────────────────────────────────────────────────────────────────────────
 
-export type CalibDeviceId = "xr" | "generic8" | "generic16" | "generic32" | "octopus";
+export type CalibDeviceId = "xr" | "generic8" | "generic16" | "generic24" | "generic32" | "octopus";
 export type LayoutShape = "board" | "head";
 
 export interface CalibPad {
@@ -104,6 +104,36 @@ const GENERIC_16_PADS: CalibPad[] = [
   { label: "O1", x: -0.25, y: 0.85, ch: 13 },
   { label: "Oz", x: 0.0, y: 0.8, ch: 14 },
   { label: "O2", x: 0.25, y: 0.85, ch: 15 },
+];
+
+const GENERIC_24_PADS: CalibPad[] = [
+  // J2 (E1-E8, Chip 1 / U5)
+  { label: "Fp1", x: -0.30, y: -0.85, ch: 0 },
+  { label: "Fp2", x: 0.30, y: -0.85, ch: 1 },
+  { label: "C3", x: -0.55, y: 0.0, ch: 2 },
+  { label: "C4", x: 0.55, y: 0.0, ch: 3 },
+  { label: "P7", x: -0.75, y: 0.35, ch: 4 },
+  { label: "P8", x: 0.75, y: 0.35, ch: 5 },
+  { label: "O1", x: -0.25, y: 0.85, ch: 6 },
+  { label: "O2", x: 0.25, y: 0.85, ch: 7 },
+  // J3 (E9-E16, Chip 2 / U6)
+  { label: "F7", x: -0.70, y: -0.45, ch: 8 },
+  { label: "F8", x: 0.70, y: -0.45, ch: 9 },
+  { label: "F3", x: -0.35, y: -0.45, ch: 10 },
+  { label: "F4", x: 0.35, y: -0.45, ch: 11 },
+  { label: "T7", x: -0.80, y: 0.0, ch: 12 },
+  { label: "T8", x: 0.80, y: 0.0, ch: 13 },
+  { label: "P3", x: -0.45, y: 0.45, ch: 14 },
+  { label: "P4", x: 0.45, y: 0.45, ch: 15 },
+  // J4 (E17-E24, Chip 3 / U7)
+  { label: "Fz", x: 0.0, y: -0.40, ch: 16 },
+  { label: "Cz", x: 0.0, y: 0.0, ch: 17 },
+  { label: "Pz", x: 0.0, y: 0.42, ch: 18 },
+  { label: "Oz", x: 0.0, y: 0.80, ch: 19 },
+  { label: "FC3", x: -0.45, y: -0.18, ch: 20 },
+  { label: "FC4", x: 0.45, y: -0.18, ch: 21 },
+  { label: "CP3", x: -0.45, y: 0.20, ch: 22 },
+  { label: "CP4", x: 0.45, y: 0.20, ch: 23 },
 ];
 
 const GENERIC_32_PADS: CalibPad[] = [
@@ -199,6 +229,16 @@ export const CALIB_LAYOUTS: CalibLayout[] = [
     pads: GENERIC_16_PADS,
   },
   {
+    id: "generic24",
+    name: "Generic 24",
+    device: "PiEEG-24 · 10-20 scalp",
+    shape: "head",
+    signalChannels: 24,
+    viewW: HEAD_VIEW,
+    viewH: HEAD_VIEW,
+    pads: GENERIC_24_PADS,
+  },
+  {
     id: "generic32",
     name: "Generic 32",
     device: "32-ch · 10-20 scalp",
@@ -239,7 +279,8 @@ export function defaultLayoutId(
 ): CalibDeviceId {
   if (montageKind === "xr") return "xr";
   if (montageKind === "octopus") return "octopus";
-  if (numChannels > 16) return "generic32";
+  if (numChannels > 24) return "generic32";
+  if (numChannels > 16) return "generic24";
   return numChannels > 8 ? "generic16" : "generic8";
 }
 

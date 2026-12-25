@@ -205,7 +205,7 @@ function NotchGroup({
 function SpikeRejectionGroup({
   spikeEnabled, spikeThreshold, spikeResetAfter, lastSpikeThreshold,
   setSpikeThreshold, setSpikeResetAfter, spikeUserAction,
-  hampelConfig, sendCommand, mock,
+  badFrames, numChannels, hampelConfig, sendCommand, mock,
 }: {
   spikeEnabled: boolean;
   spikeThreshold: number | string;
@@ -214,6 +214,8 @@ function SpikeRejectionGroup({
   setSpikeThreshold: (v: number | string) => void;
   setSpikeResetAfter: (v: number | string) => void;
   spikeUserAction: React.MutableRefObject<boolean>;
+  badFrames?: number[];
+  numChannels: number;
   hampelConfig: HampelConfig;
   sendCommand: (msg: Record<string, unknown>) => void;
   mock: boolean;
@@ -221,6 +223,9 @@ function SpikeRejectionGroup({
   const [open, setOpen] = useState(false);
   const anyActive = spikeEnabled || hampelConfig.enabled;
   const totalReplaced = hampelConfig.replaced_count;
+  const activeChips = Math.min(3, Math.max(1, Math.ceil(numChannels / 8)));
+  const chipBad = badFrames ? badFrames.slice(0, activeChips) : null;
+  const totalBadFrames = chipBad ? chipBad.reduce((a, b) => a + b, 0) : 0;
 
   return (
     <div className="sb-expand">
@@ -231,6 +236,7 @@ function SpikeRejectionGroup({
         <span className={`sb-expand-arrow${open ? " open" : ""}`}>›</span>
         Spikes {anyActive ? "ON" : "OFF"}
         {totalReplaced > 0 && <span className="sb-expand-hint">🛡 {totalReplaced.toLocaleString()}</span>}
+        {totalBadFrames > 0 && <span className="sb-expand-hint" title="Corrupted 0xC0 SPI frames held">⚠ {totalBadFrames}</span>}
       </button>
 
       {open && (
@@ -255,7 +261,9 @@ function SpikeRejectionGroup({
               >
                 Hardware
               </button>
-              <span className="spike-hint">SPI delta-threshold</span>
+              <span className="spike-hint">
+                SPI delta-threshold{chipBad ? ` · 0xC0 bad: ${chipBad.join("/")}` : ""}
+              </span>
             </div>
             <div className="spike-section-controls">
               <div className="control-group">
@@ -1091,6 +1099,8 @@ export default function App({ wsUrl, onDisconnect }: { wsUrl?: string; onDisconn
                 setSpikeThreshold={setSpikeThreshold}
                 setSpikeResetAfter={setSpikeResetAfter}
                 spikeUserAction={spikeUserAction}
+                badFrames={eeg.spikeConfig.bad_frames}
+                numChannels={eeg.numChannels}
                 hampelConfig={eeg.hampelConfig}
                 sendCommand={eeg.sendCommand}
                 mock={eeg.mock}
