@@ -79,11 +79,18 @@ def _spi_process_main(
                         return False
                     if cmd == "reg_config":
                         req_id, reg_map = arg
-                        dev.configure_registers(reg_map)
-                        settle_remaining = _SETTLE_FRAMES
-                        batch.clear()
-                        _flush_queue(data_q)
-                        _put_item(data_q, ("reset", req_id))
+                        try:
+                            dev.configure_registers(reg_map)
+                        except Exception as exc:
+                            _put_item(
+                                data_q,
+                                ("reset", (req_id, f"{type(exc).__name__}: {exc}")),
+                            )
+                        else:
+                            settle_remaining = _SETTLE_FRAMES
+                            batch.clear()
+                            _flush_queue(data_q)
+                            _put_item(data_q, ("reset", (req_id, None)))
                     elif cmd == "spi_speed_hz":
                         dev.spi_speed_hz = int(arg)
                     elif cmd == "spike_threshold":
@@ -198,8 +205,11 @@ class AcquisitionLoop:
         self._native_acq = None
         self._proc = None
         self._proc_cmd_q = None
+        self._config_lock = threading.Lock()
+        self._epoch = 0
         self._reset_seq = 0
         self._pending_reset_id: int | None = None
+        self._reset_error: str | None = None
         self._reset_ack_event = threading.Event()
         self._bad_frames: list[int] = [0, 0, 0]
         self._subscribers: list[asyncio.Queue] = []
@@ -219,6 +229,13 @@ class AcquisitionLoop:
     def num_channels(self) -> int:
         """Number of channels provided by the underlying hardware."""
         return self._hw.num_channels
+
+    @property
+    def sample_rate(self) -> int:
+        """Effective acquisition sample rate in Hz."""
+        if self._native:
+            return self._native_sample_rate
+        return int(getattr(self._hw, "sample_rate", SAMPLE_RATE))
 
     @property
     def hampel(self) -> HampelFilter:
@@ -293,33 +310,64 @@ class AcquisitionLoop:
     def restart_with_config(self, reg_map: dict[int, int]):
         """Write registers, discard stale in-flight samples, and settle ADC.
 
-        In subprocess mode, sends a synchronous ``reg_config`` command to the
-        SPI worker and waits for its ``("reset", req_id)`` acknowledgement so
-        stale pre-config frames are guaranteed flushed before returning (e.g.
-        before ``noise_test`` begins collecting samples).
+        Serialized across concurrent callers. In subprocess mode, waits for a
+        matching worker acknowledgement, flushes subscriber queues, and raises
+        on worker error or timeout before updating shadow register state.
         """
-        if (
-            self._process
-            and self._proc is not None
-            and self._proc.is_alive()
-            and self._proc_cmd_q is not None
-        ):
-            self._reset_seq += 1
-            req_id = self._reset_seq
-            self._pending_reset_id = req_id
-            self._reset_ack_event.clear()
-            self._proc_cmd_q.put(("reg_config", (req_id, dict(reg_map))))
-            self._reset_ack_event.wait(timeout=2.0)
-            if hasattr(self._hw, "_register_state"):
-                self._hw._register_state.update(reg_map)
-            self._hampel.reset()
-            return
+        with self._config_lock:
+            if self._native:
+                acq = self._native_acq
+                if acq is not None and hasattr(acq, "configure_registers"):
+                    acq.configure_registers(dict(reg_map))
+                    self._epoch += 1
+                    self._loop.call_soon_threadsafe(self._flush_subscribers)
+                    if hasattr(self._hw, "_register_state"):
+                        self._hw._register_state.update(reg_map)
+                    self._hampel.reset()
+                    return
+                raise RuntimeError(
+                    "Live register reconfiguration is not supported in --native mode"
+                )
 
-        self.stop()
-        self._hw.configure_registers(reg_map)
-        self._hampel.reset()
-        self._settle_remaining = _SETTLE_FRAMES
-        self.start()
+            if self._process:
+                if (
+                    self._proc is None
+                    or not self._proc.is_alive()
+                    or self._proc_cmd_q is None
+                ):
+                    raise RuntimeError("SPI reader process is not running")
+
+                self._reset_seq += 1
+                req_id = self._reset_seq
+                self._pending_reset_id = req_id
+                self._reset_error = None
+                self._reset_ack_event.clear()
+                self._proc_cmd_q.put(("reg_config", (req_id, dict(reg_map))))
+                acked = self._reset_ack_event.wait(timeout=3.0)
+                if not acked or self._pending_reset_id is not None:
+                    self._pending_reset_id = None
+                    raise RuntimeError(
+                        "Timed out waiting for SPI worker to apply register configuration"
+                    )
+                if self._reset_error is not None:
+                    err = self._reset_error
+                    self._reset_error = None
+                    raise RuntimeError(f"SPI worker register update failed: {err}")
+                if self._proc is None or not self._proc.is_alive():
+                    raise RuntimeError("SPI worker exited during register update")
+
+                if hasattr(self._hw, "_register_state"):
+                    self._hw._register_state.update(reg_map)
+                self._hampel.reset()
+                return
+
+            self.stop()
+            self._epoch += 1
+            self._loop.call_soon_threadsafe(self._flush_subscribers)
+            self._hw.configure_registers(reg_map)
+            self._hampel.reset()
+            self._settle_remaining = _SETTLE_FRAMES
+            self.start()
 
     def _run(self):
         if self._native:
@@ -351,7 +399,7 @@ class AcquisitionLoop:
         hw_kwargs = {
             "gpio_chip": getattr(self._hw, "gpio_chip", self._native_gpiochip),
             "num_channels": self._hw.num_channels,
-            "profile": getattr(getattr(self._hw, "_profile", None), "name", None),
+            "profile": getattr(self._hw, "_profile", None),
             "spi_speed_hz": getattr(self._hw, "spi_speed_hz", None),
             "spike_threshold": getattr(self._hw, "spike_threshold", -1),
             "spike_reset_after": getattr(self._hw, "spike_reset_after", 50),
@@ -403,7 +451,14 @@ class AcquisitionLoop:
                     continue
 
                 if kind == "reset":
-                    if self._pending_reset_id is None or payload >= self._pending_reset_id:
+                    if isinstance(payload, tuple):
+                        ack_id, err = payload
+                    else:
+                        ack_id, err = payload, None
+                    if self._pending_reset_id is not None and ack_id == self._pending_reset_id:
+                        self._epoch += 1
+                        self._loop.call_soon_threadsafe(self._flush_subscribers)
+                        self._reset_error = err
                         self._pending_reset_id = None
                         self._hampel.reset()
                         self._reset_ack_event.set()
@@ -418,6 +473,7 @@ class AcquisitionLoop:
                 if hasattr(self._hw, "_bad_frames"):
                     self._hw._bad_frames = list(bad)
 
+                epoch = self._epoch
                 frames = []
                 for t, sample in batch:
                     filtered = self._hampel.apply(sample)
@@ -428,7 +484,7 @@ class AcquisitionLoop:
                         "channels": filtered,
                     })
                 if frames:
-                    self._loop.call_soon_threadsafe(self._enqueue_batch, frames)
+                    self._loop.call_soon_threadsafe(self._enqueue_batch, frames, epoch)
         finally:
             self._reset_ack_event.set()
             try:
@@ -539,6 +595,7 @@ class AcquisitionLoop:
         """
         interval = 1.0 / getattr(self._hw, "sample_rate", SAMPLE_RATE)
         while not self._stop_event.is_set():
+            epoch = self._epoch
             sample = self._hw.read_sample()
             sample = self._hampel.apply(sample)
             self._sample_count += 1
@@ -547,7 +604,7 @@ class AcquisitionLoop:
                 "n": self._sample_count,
                 "channels": sample,
             }
-            self._loop.call_soon_threadsafe(self._enqueue, frame)
+            self._loop.call_soon_threadsafe(self._enqueue, frame, epoch)
             time.sleep(interval)
 
     def _run_hardware(self):
@@ -592,13 +649,24 @@ class AcquisitionLoop:
             })
 
             if len(batch) >= _PROC_BATCH_SIZE:
-                self._loop.call_soon_threadsafe(self._enqueue_batch, batch)
+                self._loop.call_soon_threadsafe(self._enqueue_batch, batch, self._epoch)
                 batch = []
 
         if batch:
-            self._loop.call_soon_threadsafe(self._enqueue_batch, batch)
+            self._loop.call_soon_threadsafe(self._enqueue_batch, batch, self._epoch)
 
-    def _enqueue(self, frame: dict):
+    def _flush_subscribers(self):
+        """Drain queued pre-reset frames from all subscriber queues on the event loop."""
+        for q in self._subscribers:
+            while True:
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+
+    def _enqueue(self, frame: dict, epoch: int | None = None):
+        if epoch is not None and epoch != self._epoch:
+            return
         for q in self._subscribers:
             try:
                 q.put_nowait(frame)
@@ -613,12 +681,13 @@ class AcquisitionLoop:
                 except asyncio.QueueFull:
                     pass
 
-    def _enqueue_batch(self, frames: list[dict]):
+    def _enqueue_batch(self, frames: list[dict], epoch: int | None = None):
         """Enqueue a whole batch of frames from a single event-loop callback.
 
-        Used by native acquisition so the read thread schedules one
-        ``call_soon_threadsafe`` per ``read_batch`` rather than one per sample.
+        Ignores batches scheduled under an older configuration epoch.
         """
+        if epoch is not None and epoch != self._epoch:
+            return
         for frame in frames:
             self._enqueue(frame)
 

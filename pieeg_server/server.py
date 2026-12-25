@@ -117,9 +117,11 @@ class PiEEGServer:
                 self.enable_notch(self._notch_filter.freq, self._notch_filter.q)
 
     def _sample_rate(self) -> int:
-        """Best-effort hardware sample rate; defaults to 250 Hz (PiEEG/SPI)."""
-        hw = getattr(self._acq, "_hw", None)
-        rate = getattr(hw, "sample_rate", None)
+        """Best-effort effective acquisition sample rate; defaults to 250 Hz."""
+        rate = getattr(self._acq, "sample_rate", None)
+        if not rate:
+            hw = getattr(self._acq, "_hw", None)
+            rate = getattr(hw, "sample_rate", None)
         try:
             return int(rate) if rate else 250
         except (TypeError, ValueError):
@@ -1035,7 +1037,12 @@ class PiEEGServer:
             }}))
             return
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._acq.restart_with_config, reg_map)
+        try:
+            await loop.run_in_executor(None, self._acq.restart_with_config, reg_map)
+        except Exception as exc:
+            logger.error("Failed to write registers: %s", exc)
+            await ws.send(json.dumps({"reg_config": {"status": "error", "error": str(exc)}}))
+            return
         self._reset_filters()
         logger.info("Registers written: %s", {hex(k): hex(v) for k, v in reg_map.items()})
         await self._broadcast_reg_config()
@@ -1052,7 +1059,12 @@ class PiEEGServer:
             }}))
             return
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._acq.restart_with_config, dict(reg_map))
+        try:
+            await loop.run_in_executor(None, self._acq.restart_with_config, dict(reg_map))
+        except Exception as exc:
+            logger.error("Failed to apply register preset %s: %s", preset_name, exc)
+            await ws.send(json.dumps({"reg_config": {"status": "error", "error": str(exc)}}))
+            return
         self._reset_filters()
         logger.info("Register preset applied: %s", preset_name)
         await self._broadcast_reg_config()
@@ -1089,6 +1101,7 @@ class PiEEGServer:
 
         hw = self._acq._hw
         num_ch = self._num_channels
+        sr = self._sample_rate()
 
         # 1. Save current config
         saved_config = dict(hw.register_state)
@@ -1096,25 +1109,35 @@ class PiEEGServer:
         # 2. Set internal short (0x01 on all CHnSET)
         short_regs = {r: 0x01 for r in range(0x05, 0x0D)}
         loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._acq.restart_with_config, short_regs)
+        try:
+            await loop.run_in_executor(None, self._acq.restart_with_config, short_regs)
+        except Exception as exc:
+            return {
+                "rms": [0.0] * num_ch,
+                "max_rms": 0.0,
+                "verdict": f"Noise test unavailable: {exc}",
+                "recommendation": "Check hardware mode and SPI connection.",
+                "duration": duration,
+                "samples_collected": 0,
+            }
         self._reset_filters()
 
-        # 3. Discard first 0.5s (settling time)
-        settle_samples = int(0.5 * 250)
+        # 3. Discard first 0.5s (settling time; allow up to 2.0s for first post-reset batch)
+        settle_samples = int(0.5 * sr)
         test_q = self._acq.subscribe()
         try:
-            for _ in range(settle_samples):
+            for i in range(settle_samples):
                 try:
-                    await asyncio.wait_for(test_q.get(), timeout=0.1)
+                    await asyncio.wait_for(test_q.get(), timeout=2.0 if i == 0 else 0.25)
                 except asyncio.TimeoutError:
                     break
 
             # 4. Collect `duration` seconds of data
-            collect_samples = int(duration * 250)
+            collect_samples = int(duration * sr)
             data: list[list[float]] = [[] for _ in range(num_ch)]
-            for _ in range(collect_samples):
+            for i in range(collect_samples):
                 try:
-                    frame = await asyncio.wait_for(test_q.get(), timeout=0.1)
+                    frame = await asyncio.wait_for(test_q.get(), timeout=2.0 if i == 0 else 0.25)
                     channels = frame.get("channels", [])
                     for ch in range(min(num_ch, len(channels))):
                         data[ch].append(channels[ch])
@@ -1124,6 +1147,7 @@ class PiEEGServer:
             self._acq.unsubscribe(test_q)
 
         # 5. Compute RMS per channel
+        samples_collected = len(data[0]) if data and data[0] else 0
         rms_values = []
         for ch in range(num_ch):
             if data[ch]:
@@ -1134,14 +1158,27 @@ class PiEEGServer:
                 rms_values.append(0.0)
 
         # 6. Restore original config + restart
-        if saved_config:
-            await loop.run_in_executor(None, self._acq.restart_with_config, saved_config)
-        else:
-            normal_regs = {r: 0x00 for r in range(0x05, 0x0D)}
-            await loop.run_in_executor(None, self._acq.restart_with_config, normal_regs)
-        self._reset_filters()
+        restore_regs = saved_config if saved_config else {r: 0x00 for r in range(0x05, 0x0D)}
+        try:
+            await loop.run_in_executor(None, self._acq.restart_with_config, restore_regs)
+            self._reset_filters()
+        except Exception as exc:
+            logger.error("Failed to restore registers after noise test: %s", exc)
 
         # 7. Build verdict and recommendation
+        if samples_collected == 0:
+            return {
+                "rms": rms_values,
+                "max_rms": 0.0,
+                "verdict": "Noise test failed: no samples received from hardware.",
+                "recommendation": (
+                    "ADC did not deliver samples after switching to internal short. "
+                    "Run 'pieeg-server doctor --hardware' to check DRDY and SPI wiring."
+                ),
+                "duration": duration,
+                "samples_collected": 0,
+            }
+
         max_rms = max(rms_values) if rms_values else 0
         bad_channels = [i + 1 for i, v in enumerate(rms_values) if v > 15]
         marginal_channels = [i + 1 for i, v in enumerate(rms_values) if 5 <= v <= 15]

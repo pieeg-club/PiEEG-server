@@ -617,18 +617,25 @@ class TestMultiChipAndFramingProtection:
         hw.close()
 
     def test_c0_corruption_holds_last_good_chip_without_spike_or_gap(self):
-        """A single bit-shifted non-0xC0 SPI frame holds last valid chip data."""
+        """Pre-baseline corrupt frames return None; post-baseline corrupt frames hold last good."""
         hw = PiEEGHardware(num_channels=24, profile="pi4")
         hw.spike_threshold = -1
 
         good_frame = [0xC0, 0x00, 0x00] + [0x00, 0x00, 0x64] * 8  # small clean code
         corrupt_frame = [0x80, 0xFF, 0xFF] + [0x7F, 0xFF, 0xFF] * 8  # +2.25V spike!
+        short_frame = [0xC0, 0x00]  # truncated frame
+
+        # Before any valid 0xC0 frame is seen, corrupt/short frames must NOT decode
+        assert hw._decode_chip_frame(1, corrupt_frame) is None
+        assert hw._decode_chip_frame(1, short_frame) is None
+        assert hw.bad_frames == [0, 2, 0]
 
         clean = hw._decode_chip_frame(1, good_frame)
-        assert hw.bad_frames == [0, 0, 0]
+        assert clean is not None
+        assert hw.bad_frames == [0, 2, 0]
 
         held = hw._decode_chip_frame(1, corrupt_frame)
-        assert hw.bad_frames == [0, 1, 0]
+        assert hw.bad_frames == [0, 3, 0]
         assert held == clean  # +2.25V spike completely suppressed, no frame drop
 
     def test_16ch_decoupled_poll_handles_drifting_independent_clocks(self):

@@ -354,21 +354,27 @@ class PiEEGHardware:
 
     # --- public API ---
 
-    def _decode_chip_frame(self, chip_idx: int, raw: list[int]) -> list[float]:
+    @staticmethod
+    def _is_c0_frame(raw: list[int]) -> bool:
+        """True when ``raw`` is a 27-byte ADS1299 frame starting with 0xC_."""
+        return len(raw) == BYTES_PER_READ and (raw[0] & 0xF0) == 0xC0
+
+    def _decode_chip_frame(self, chip_idx: int, raw: list[int]) -> list[float] | None:
         """Validate 0xC0 status header and decode 8 channels for one chip.
 
-        If a valid 0xC0 stream is active and a single frame arrives with a
-        corrupted status header (SPI bit-shift / SCLK glitch), increment
-        ``bad_frames[chip_idx]`` and hold that chip's previous valid sample
-        instead of emitting +/-2.25V garbage or dropping the frame (which would
-        create a sample gap and ring causal IIR filters).
+        - Valid 0xC0 frame: decode, mark baseline seen, and cache last-good sample.
+        - Corrupted / short frame after baseline exists: increment ``bad_frames``
+          and hold the chip's previous valid sample (prevents +/-2.25V spikes
+          without creating sample gaps).
+        - Corrupted / short frame before any valid baseline exists (e.g. startup
+          or right after register reset): increment ``bad_frames`` and return
+          ``None`` so garbage is never decoded into the stream.
         """
         bad = getattr(self, "_bad_frames", None)
         seen = getattr(self, "_seen_c0", None)
         last_good = getattr(self, "_last_good_chip", None)
 
-        status_ok = len(raw) == BYTES_PER_READ and (raw[0] & 0xF0) == 0xC0
-        if status_ok:
+        if self._is_c0_frame(raw):
             decoded = self._decode_channels(raw)
             if seen is not None:
                 seen[chip_idx] = True
@@ -385,7 +391,7 @@ class PiEEGHardware:
             and last_good[chip_idx] is not None
         ):
             return list(last_good[chip_idx])
-        return self._decode_channels(raw)
+        return None
 
     def poll_sample(self) -> list[float] | None:
         """Non-blocking single-iteration DRDY poll and SPI read (8, 16, or 24 ch).
@@ -411,17 +417,18 @@ class PiEEGHardware:
             self._cs2_set(1)
 
             # Guard against an unpowered/disconnected header where DRDY1 stays 0
-            if (raw1[0] & 0xF0) != 0xC0 and self._drdy_get() == 0:
+            if not self._is_c0_frame(raw1) and self._drdy_get() == 0:
                 time.sleep(0.004)
 
-            if not self._is_valid_frame(raw3):
+            if self._is_c0_frame(raw3) and not self._is_valid_frame(raw3):
                 return None
 
-            out = []
-            out.extend(self._decode_chip_frame(0, raw1))
-            out.extend(self._decode_chip_frame(1, raw2))
-            out.extend(self._decode_chip_frame(2, raw3))
-            return out
+            c1 = self._decode_chip_frame(0, raw1)
+            c2 = self._decode_chip_frame(1, raw2)
+            c3 = self._decode_chip_frame(2, raw3)
+            if c1 is None or c2 is None or c3 is None:
+                return None
+            return c1 + c2 + c3
 
         if self._num_channels == 16:
             # Poll chip 2 independently so it is always read right after DRDY2 falls
@@ -434,8 +441,10 @@ class PiEEGHardware:
                 self._cs_set(0)
                 raw2 = self._spi2.readbytes(BYTES_PER_READ)
                 self._cs_set(1)
-                if self._is_valid_frame(raw2):
-                    self._latched_ch2 = self._decode_chip_frame(1, raw2)
+                if not self._is_c0_frame(raw2) or self._is_valid_frame(raw2):
+                    ch2 = self._decode_chip_frame(1, raw2)
+                    if ch2 is not None:
+                        self._latched_ch2 = ch2
 
             # Poll chip 1 as the sample clock
             d1 = self._drdy_get()
@@ -449,7 +458,7 @@ class PiEEGHardware:
             self._drdy1_armed = False
             raw1 = self._spi1.readbytes(BYTES_PER_READ)
             ch1 = self._decode_chip_frame(0, raw1)
-            if self._latched_ch2 is None:
+            if ch1 is None or self._latched_ch2 is None:
                 return None
             return ch1 + list(self._latched_ch2)
 
@@ -464,7 +473,7 @@ class PiEEGHardware:
 
         self._drdy1_armed = False
         raw1 = self._spi1.readbytes(BYTES_PER_READ)
-        if not self._is_valid_frame(raw1):
+        if self._is_c0_frame(raw1) and not self._is_valid_frame(raw1):
             return None
         return self._decode_chip_frame(0, raw1)
 
@@ -472,7 +481,7 @@ class PiEEGHardware:
         """
         Read one sample from the ADC (8, 16, or 24 channels) when DRDY1 is ready.
 
-        Returns None when rejected by legacy delta-threshold spike filter.
+        Returns None when rejected by framing or legacy delta-threshold check.
         Returns a list of floats (microvolts) on success.
         """
         raw1 = self._spi1.readbytes(BYTES_PER_READ)
@@ -483,13 +492,14 @@ class PiEEGHardware:
             raw2 = self._spi2.readbytes(BYTES_PER_READ)
             self._cs_set(1)
 
-            if not self._is_valid_frame(raw2):
+            if self._is_c0_frame(raw2) and not self._is_valid_frame(raw2):
                 return None
 
-            channels = []
-            channels.extend(self._decode_chip_frame(0, raw1))
-            channels.extend(self._decode_chip_frame(1, raw2))
-            return channels
+            c1 = self._decode_chip_frame(0, raw1)
+            c2 = self._decode_chip_frame(1, raw2)
+            if c1 is None or c2 is None:
+                return None
+            return c1 + c2
         elif self._num_channels == 24:
             self._cs_set(0)
             raw2 = self._spi2.readbytes(BYTES_PER_READ)
@@ -499,16 +509,17 @@ class PiEEGHardware:
             raw3 = self._spi2.readbytes(BYTES_PER_READ)
             self._cs2_set(1)
 
-            if not self._is_valid_frame(raw3):
+            if self._is_c0_frame(raw3) and not self._is_valid_frame(raw3):
                 return None
 
-            channels = []
-            channels.extend(self._decode_chip_frame(0, raw1))
-            channels.extend(self._decode_chip_frame(1, raw2))
-            channels.extend(self._decode_chip_frame(2, raw3))
-            return channels
+            c1 = self._decode_chip_frame(0, raw1)
+            c2 = self._decode_chip_frame(1, raw2)
+            c3 = self._decode_chip_frame(2, raw3)
+            if c1 is None or c2 is None or c3 is None:
+                return None
+            return c1 + c2 + c3
         else:
-            if not self._is_valid_frame(raw1):
+            if self._is_c0_frame(raw1) and not self._is_valid_frame(raw1):
                 return None
             return self._decode_chip_frame(0, raw1)
 
