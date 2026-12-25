@@ -4,7 +4,7 @@
 
 # PiEEG-server
 
-**Real-time EEG streaming platform for PiEEG ([8](https://github.com/pieeg-club/PiEEG)/[16](https://github.com/pieeg-club/PiEEG-16)/[24](https://github.com/pieeg-club/PiEEG-24) ch), JNEEG ([8](https://www.pieeg.com/hardware/jneeg) ch Jetson Nano), IronBCI ([8](https://github.com/pieeg-club/ironbci) ch BLE) and IronBCI ([32](https://github.com/pieeg-club/ironbci-32) ch USB serial)**
+**Real-time EEG streaming platform for PiEEG ([8](https://github.com/pieeg-club/PiEEG)/[16](https://github.com/pieeg-club/PiEEG-16) ch), JNEEG ([8](https://www.pieeg.com/hardware/jneeg) ch Jetson Nano), IronBCI ([8](https://github.com/pieeg-club/ironbci) ch BLE) and IronBCI ([32](https://github.com/pieeg-club/ironbci-32) ch USB serial)**
 
 Reads at +250 Hz · streams over WebSocket · live dashboard with spectral analysis, topographic maps, experiences gallery, VRChat OSC, Lab Streaming Layer, webhook automation — Raspberry Pi (SPI), NVIDIA Jetson Nano (JNEEG), IronBCI (Bluetooth LE), or IronBCI-32 (USB serial).
 
@@ -137,22 +137,7 @@ Read https://raw.githubusercontent.com/pieeg-club/PiEEG-server/main/README.md, i
 | **F) pip + Studio** | `pip install pieeg-server[studio]` | Adds **PiEEG Studio** (offline MNE-Python analysis suite) |
 | **G) pip + Studio MOABB** | `pip install pieeg-server[studio-moabb]` | Adds **MOABB** & **PyRiemann** for BCI dataset downloads & benchmarking |
 
-<<<<<<< HEAD
 </details>
-=======
-> **PiEEG-24 users:** the 24-channel shield (3× ADS1299 sharing Chip 1's oscillator clock, CS on CE0 / GPIO19 / GPIO21, DRDY on GPIO26 / GPIO13 / GPIO5) is supported out of the box:
-> ```bash
-> pieeg-server --device pieeg24
-> pieeg-server record session.csv --device pieeg24
-> ```
-> Make sure `SPI1` and audio overlays claiming GPIO19/GPIO21 are disabled in `/boot/firmware/config.txt`. See the [PiEEG-24 SDK](https://github.com/pieeg-club/PiEEG-24/tree/main/SDK) for hardware self-test scripts.
-
-> **IronBCI / EAREEG users:** install the BLE extra for Bluetooth Low Energy support:
-> ```bash
-> pip install pieeg-server[ironbci]
-> ```
-> Then run with `pieeg-server --device ironbci8`. See [CLI Reference](#cli-reference) for BLE options.
->>>>>>> origin/feat/pieeg-24
 
 <details>
 <summary><b>🔌 Hardware-specific setup</b> — IronBCI (BLE) · IronBCI-32 (USB serial) · Jetson Nano (JNEEG)</summary>
@@ -225,7 +210,6 @@ enabled on 16-channel rigs.
 ```bash
 pieeg-server                        # stream 16 ch (PiEEG)
 pieeg-server --device pieeg8        # 8-channel PiEEG shield
-pieeg-server --device pieeg24       # 24-channel PiEEG-24 shield (3× ADS1299)
 pieeg-server --device ironbci8      # IronBCI via Bluetooth LE
 pieeg-server --device ironbci8 --ble-name MyBoard   # custom BLE name
 pieeg-server --device ironbci32 --serial-port /dev/ttyACM0  # IronBCI-32 via USB serial
@@ -526,7 +510,7 @@ Add the script tag to your HTML:
 | Feature | Description |
 |---------|-------------|
 | **250 Hz streaming** | WebSocket (`ws://<host>:1616`), plain JSON, language-agnostic |
-| **8 / 16 / 24 / 32 channel** | PiEEG-8, PiEEG-16, PiEEG-24 (SPI), IronBCI-8 (BLE) and IronBCI-32 (USB serial) |
+| **8 / 16 / 32 channel** | PiEEG-8, PiEEG-16 (SPI), IronBCI-8 (BLE) and IronBCI-32 (USB serial) |
 | **IronBCI BLE** | Bluetooth Low Energy support for IronBCI / EAREEG boards; auto-scan or direct MAC address |
 | **IronBCI-32 USB** | Pure-Python pyserial driver for [IronBCI-32](https://github.com/pieeg-club/ironbci-32) (32 ch, FreeEEG wire protocol, 921600 baud) — no BrainFlow required |
 | **Bandpass filter** | Butterworth IIR (SOS), per-channel state, adjustable live via WebSocket |
@@ -981,7 +965,7 @@ Every frame from the WebSocket is a JSON object:
 |-------|------|-------------|
 | `t` | float | Unix timestamp (seconds, 6-decimal precision) |
 | `n` | int | Sample number (monotonic, incremental) |
-| `channels` | float[] | µV per channel (8, 16, 24, or 32 elements) |
+| `channels` | float[] | µV per channel (8 or 16 elements) |
 
 ### Welcome message (on connect)
 
@@ -1217,7 +1201,7 @@ pieeg-server --record session.csv                        # record while streamin
 | `--duration SEC` | — | Stop after N seconds (default: until Ctrl-C) |
 | `--native` | — | Use the native `pieeg-core` acquisition loop — recommended for high sample rates (e.g. 2000 SPS × 16 ch) where the pure-Python read loop drops samples. Requires `pieeg-core` built with the `hardware` feature (aarch64 Pi wheel). |
 | `--sample-rate SPS` | device native | ADC output data rate for `--native`: `250`, `500`, `1000`, `2000`, or `4000`. |
-| `--device DEVICE` | `pieeg16` | `pieeg8`, `pieeg16`, `pieeg24`, `jneeg`, `ironbci8`, or `ironbci32` |
+| `--device DEVICE` | `pieeg16` | `pieeg8`, `pieeg16`, `jneeg`, `ironbci8`, or `ironbci32` |
 | `--gpio-chip PATH` | `/dev/gpiochip4` | GPIO chip device |
 | `--mock` | — | Synthetic EEG (no hardware needed) |
 
@@ -1307,7 +1291,7 @@ pieeg-server [OPTIONS] [COMMAND]
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--device DEVICE` | `pieeg16` | `pieeg8`, `pieeg16`, `pieeg24`, `jneeg`, `ironbci8`, or `ironbci32` |
+| `--device DEVICE` | `pieeg16` | `pieeg8`, `pieeg16`, `jneeg`, `ironbci8`, or `ironbci32` |
 | `--ble-name NAME` | `EAREEG` | BLE advertised device name (IronBCI only) |
 | `--ble-address ADDR` | — | BLE MAC address — skip scan, connect directly |
 | `--serial-port PORT` | — | USB serial port for IronBCI-32 (e.g. `/dev/ttyACM0`, `COM3`) |
@@ -1347,8 +1331,8 @@ pieeg-server [OPTIONS] [COMMAND]
 
 ```
 ┌──────────────────────────────────────────────────────────┐
-│  Raspberry Pi + PiEEG Shield (8, 16, or 24 ch)           │
-│  — or — IronBCI / EAREEG board (8 ch BLE / 32 ch USB)    │
+│  Raspberry Pi + PiEEG Shield (8 or 16 ch)                │
+│  — or — IronBCI / EAREEG board (8 ch, Bluetooth LE)      │
 │                                                          │
 │  hardware.py     → SPI/GPIO init, ADS1299 config (PiEEG) │
 │  ironbci.py      → BLE scan + GATT notifications (IronBCI)│
