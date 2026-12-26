@@ -230,6 +230,26 @@ class TestMultichannelFilter:
         result = mf.apply_block([])
         assert result == []
 
+    def test_dc_offset_startup_has_no_spike_transient(self):
+        """A 50,000 uV electrode half-cell DC offset must not ring on startup."""
+        mf = MultichannelFilter(num_channels=24, lowcut=1.0, highcut=40.0, fs=SAMPLE_RATE)
+        for i in range(int(SAMPLE_RATE)):
+            t = i / SAMPLE_RATE
+            # 50 mV DC + 25 uV 10 Hz alpha across all 24 channels
+            sample = [50_000.0 + ch * 1_000.0 + 25.0 * math.sin(2 * math.pi * 10 * t) for ch in range(24)]
+            out = mf.apply_sample(sample)
+            assert len(out) == 24
+            assert max(abs(v) for v in out) < 60.0, f"Startup DC transient spike at sample {i}: {max(abs(v) for v in out)}"
+
+    def test_reset_re_seeds_cleanly_after_mode_change(self):
+        """Resetting after a +/-1875 uV test signal prevents ringing on normal DC."""
+        mf = MultichannelFilter(num_channels=8, lowcut=1.0, highcut=40.0, fs=SAMPLE_RATE)
+        for i in range(100):
+            mf.apply_sample([1875.0 if i < 50 else -1875.0] * 8)
+        mf.reset()
+        out = mf.apply_sample([40_000.0] * 8)
+        assert all(abs(v) < 1e-6 for v in out)
+
 
 # ── Notch filter tests ───────────────────────────────────────────────────────
 

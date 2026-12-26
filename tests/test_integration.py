@@ -25,6 +25,7 @@ from pieeg_server.server import PiEEGServer
 TEST_HOST = "127.0.0.1"
 TEST_PORT = 19616
 TEST_PORT_8CH = 19617
+TEST_PORT_24CH = 19624
 
 
 @pytest.fixture
@@ -336,5 +337,49 @@ class TestLSLGroups:
                 await ws.send(json.dumps({"cmd": "lsl_groups_get"}))
                 msg = await self._recv_command_response(ws)
                 assert msg["lsl_groups"]["groups"] == groups  # Still the valid ones
+
+        event_loop.run_until_complete(check())
+
+
+@pytest.fixture
+def server_stack_24ch(event_loop):
+    """Start 24-channel PiEEG-24 mock -> acquisition -> WebSocket server."""
+    hw = MockHardware(num_channels=24)
+    hw.open()
+    acq = AcquisitionLoop(hw, event_loop, mock=True)
+    acq.start()
+    server = PiEEGServer(acq, host=TEST_HOST, port=TEST_PORT_24CH,
+                         num_channels=acq.num_channels)
+
+    server_task = event_loop.create_task(server.run())
+    event_loop.run_until_complete(asyncio.sleep(0.3))
+
+    yield server
+
+    acq.stop()
+    hw.close()
+    server_task.cancel()
+    try:
+        event_loop.run_until_complete(server_task)
+    except asyncio.CancelledError:
+        pass
+
+
+class TestTwentyFourChannelPipeline:
+    """Full pipeline test for PiEEG-24 (24-channel profile)."""
+
+    def test_24ch_welcome_and_frames(self, server_stack_24ch, event_loop):
+        async def check():
+            async with websockets.connect(f"ws://{TEST_HOST}:{TEST_PORT_24CH}") as ws:
+                welcome = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                assert welcome["status"] == "connected"
+                assert welcome["channels"] == 24
+                assert welcome["sample_rate"] == 250
+                assert welcome["spike_config"]["bad_frames"] == [0, 0, 0]
+
+                for _ in range(5):
+                    frame = json.loads(await asyncio.wait_for(ws.recv(), timeout=3.0))
+                    assert len(frame["channels"]) == 24
+                    assert all(math.isfinite(v) for v in frame["channels"])
 
         event_loop.run_until_complete(check())

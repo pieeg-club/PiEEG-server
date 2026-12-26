@@ -198,3 +198,158 @@ class TestStartStop:
 
         event_loop.run_until_complete(drain())
         assert acq.sample_count >= 10
+
+
+class _FakeSpiWorkerHardware:
+    """Deterministic stand-in hardware used to test _spi_process_main logic."""
+
+    instances = []
+
+    def __init__(self, gpio_chip=None, num_channels=24, profile=None):
+        self.gpio_chip = gpio_chip or "/dev/gpiochip4"
+        self.num_channels = num_channels
+        self._profile = profile
+        self.spi_speed_hz = 4_000_000
+        self.spike_threshold = -1
+        self.spike_reset_after = 50
+        self.bad_frames = [0, 0, 0]
+        self._register_state = {}
+        self.opened = False
+        self.closed = False
+        self.mode_val = 10.0
+        self._polls = 0
+        _FakeSpiWorkerHardware.instances.append(self)
+
+    def open(self):
+        self.opened = True
+
+    def close(self):
+        self.closed = True
+
+    def configure_registers(self, reg_map):
+        if reg_map.get(0xFF) == 0xFF:
+            raise RuntimeError("simulated SPI register failure")
+        self._register_state.update(reg_map)
+        if reg_map.get(0x05) == 0x01:
+            self.mode_val = 0.5
+
+    @property
+    def register_state(self):
+        return dict(self._register_state)
+
+    def poll_sample(self):
+        self._polls += 1
+        if self._polls % 2 == 0:
+            time.sleep(0.0002)
+            return [self.mode_val] * self.num_channels
+        return None
+
+
+class TestIsolatedSpiWorker:
+    """Validate _spi_process_main settling, batching, reset flush, and cleanup."""
+
+    def test_worker_settles_batches_flushes_on_reg_config_and_closes(self):
+        import os
+        import queue
+        import threading
+        from pieeg_server.acquisition import _spi_process_main, _PROC_BATCH_SIZE
+
+        _FakeSpiWorkerHardware.instances.clear()
+        data_q: queue.Queue = queue.Queue(maxsize=64)
+        cmd_q: queue.Queue = queue.Queue()
+        info_q: queue.Queue = queue.Queue()
+
+        t = threading.Thread(
+            target=_spi_process_main,
+            args=(
+                {"num_channels": 24, "gpio_chip": "/dev/gpiochip0"},
+                data_q,
+                cmd_q,
+                info_q,
+                os.getpid(),
+                _FakeSpiWorkerHardware,
+            ),
+            daemon=True,
+        )
+        t.start()
+
+        kind, gpio = info_q.get(timeout=2.0)
+        assert kind == "ready"
+        assert gpio == "/dev/gpiochip0"
+
+        # Receive first post-settle batch (mode_val = 10.0)
+        msg_kind, (batch, bad) = data_q.get(timeout=2.0)
+        assert msg_kind == "batch"
+        assert len(batch) == _PROC_BATCH_SIZE
+        assert len(batch[0][1]) == 24
+        assert batch[0][1][0] == 10.0
+        assert bad == [0, 0, 0]
+
+        # Send synchronous register reconfiguration -> must emit ('reset', (7, None))
+        cmd_q.put(("reg_config", (7, {0x05: 0x01})))
+        saw_reset = False
+        post_batch = None
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            mk, payload = data_q.get(timeout=1.0)
+            if mk == "reset" and payload == (7, None):
+                saw_reset = True
+            elif saw_reset and mk == "batch":
+                post_batch = payload[0]
+                break
+
+        assert saw_reset is True
+        assert post_batch is not None
+        assert post_batch[0][1][0] == 0.5  # post-reset shorted value
+
+        cmd_q.put(("stop", None))
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+        assert _FakeSpiWorkerHardware.instances[0].closed is True
+
+    def test_spawn_process_end_to_end_and_sync_restart(self, event_loop):
+        """Exercise AcquisitionLoop(process=True) across a real spawned OS process."""
+        from pieeg_server.profiles import HardwareProfile
+
+        custom_prof = HardwareProfile(
+            name="custom-24", spi_speed_hz=1_000_000, manage_cs_pin=True, cs_pin_2=21
+        )
+        hw = _FakeSpiWorkerHardware(num_channels=24, profile=custom_prof)
+        acq = AcquisitionLoop(
+            hw, event_loop, process=True, hw_factory=_FakeSpiWorkerHardware
+        )
+        acq.start()
+        try:
+            async def collect_initial():
+                frame = await asyncio.wait_for(acq.queue.get(), timeout=5.0)
+                assert len(frame["channels"]) == 24
+                assert frame["channels"][0] == 10.0
+
+            event_loop.run_until_complete(collect_initial())
+
+            # Worker failure must raise and NOT update shadow register_state
+            with pytest.raises(RuntimeError, match="simulated SPI register failure"):
+                acq.restart_with_config({0xFF: 0xFF})
+            assert 0xFF not in hw.register_state
+
+            # Reconfigure registers synchronously across the process boundary;
+            # existing acq.queue must also be flushed of stale 10.0 samples
+            acq.restart_with_config({0x05: 0x01})
+            assert hw.register_state[0x05] == 0x01
+
+            async def collect_post_reset():
+                frame = await asyncio.wait_for(acq.queue.get(), timeout=5.0)
+                assert frame["channels"][0] == 0.5
+
+            event_loop.run_until_complete(collect_post_reset())
+        finally:
+            acq.stop()
+            assert acq._proc is None
+
+    def test_native_mode_exposes_sample_rate_and_guards_restart(self, event_loop):
+        """Native mode exposes sample_rate and rejects unsupported live reg writes cleanly."""
+        hw = MockHardware(num_channels=24)
+        acq = AcquisitionLoop(hw, event_loop, native=True, sample_rate=2000)
+        assert acq.sample_rate == 2000
+        with pytest.raises(RuntimeError, match="not supported in --native mode"):
+            acq.restart_with_config({0x05: 0x01})

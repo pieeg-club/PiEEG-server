@@ -82,6 +82,14 @@ class TestMockHardwareBasics:
             for ch_val in sample:
                 assert math.isfinite(ch_val), f"Non-finite value: {ch_val}"
 
+    def test_24ch_returns_24_finite_channels(self):
+        with MockHardware(num_channels=24) as h24:
+            assert h24.num_channels == 24
+            for _ in range(100):
+                sample = h24.read_sample()
+                assert len(sample) == 24
+                assert all(math.isfinite(v) for v in sample)
+
 
 class TestSignalAmplitude:
     """Verify amplitudes are within physiologically plausible EEG ranges."""
